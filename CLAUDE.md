@@ -15,6 +15,15 @@ for example ARM due to TSO assumptions.
 Topology: `src/app/firedancer/topology.c`.
 Tiles: `src/disco`, `src/discof`.
 
+## BlockMachine fork
+
+This is the BlockMachine fork (`github.com/aniketfuryrocks/firedancer`). The aim, the target
+host, the memory constraints, and the offline-replay path we build on are documented in
+**`BLOCKMACHINE.md`** at the repo root — read it before operating on the BlockMachine effort.
+Short version: replay the chain to produce **bank-hash-verified (1:1) account state**, on a
+**31 GiB / no-GPU** host, then stream that state over a network later. Build on
+`firedancer-dev backtest` (`contrib/offline-replay/`), don't reinvent it.
+
 ## Building
 
 `make -j` - builds everything
