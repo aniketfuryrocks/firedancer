@@ -45,30 +45,51 @@ here. The `bm` prototype's operational docs and agave pipeline maps remain a use
 (`wiredancer/` is an FPGA experiment we are not using). Treat the budget as **31 GiB of system
 RAM, no swap.**
 
-**This is in direct tension with mainnet-scale replay.** Firedancer keeps the **account index
-fully in memory**, and per `src/app/firedancer/config/default.toml` (the `[accounts]` section,
-~line 560): *"Storing 1 billion accounts requires around 100 GiB of index space."* The default
-`max_accounts = 1_300_000_000`. Mainnet has ~1B+ accounts, so the index alone is ~100+ GiB —
-**roughly 3× the entire host's RAM.** The in-memory account *cache* (`cache_size_gib`, default
-11) is separate and tunable down to a floor, but **the index is the wall**, and shrinking
-`max_accounts` below the chain's real account count makes the validator crash.
+**This is in direct tension with mainnet-scale replay, and it's code-verified — not just a
+config comment.** Firedancer's accounts db (`fd_accdb`) splits cold account **data** onto NVMe
+but keeps the **index fully in pinned RAM, allocated up front**:
+
+- The per-account index entry is `fd_accdb_accmeta_t` = **64 bytes** (deliberately one cache
+  line — `src/flamenco/accdb/fd_accdb_private.h:189`). `accmeta.offset_fork` is a 48-bit file
+  offset: the index *is* the RAM map of pubkey → on-disk location.
+- The accdb workspace footprint allocates `max_accounts * sizeof(fd_accdb_accmeta_t)` up front
+  plus a `~max_accounts/2` hash chain of `uint`s (`fd_accdb_shmem.c:104,106`). It is a
+  firedancer **workspace** (`topology.c:183`, hugetlbfs/pinned RAM), not a file mmap.
+- Cold account **data** is `pwrite`-streamed to the `accounts.db` file on NVMe in partitions
+  (`fd_snapwr_tile.c:119`, fd `FD_ACCDB_FD_RW`). Only the data spills to disk; **the index does
+  not.** There is no "spill the index to disk" knob — it is RAM-resident by design.
+
+Default `max_accounts = 1_300_000_000` (`default.toml:571`). The index RAM cost is therefore
+~64 B/account:
+
+| accounts | index RAM (accmeta + ~½ chain) |
+|---|---|
+| ~480 M | ~31 GiB ← the *whole host*, index only |
+| 1.0 B | ~64–66 GiB |
+| 1.3 B (default) | ~83–87 GiB |
+
+Mainnet (~1 B+ accounts) needs **~64–87 GiB of pinned RAM for the index alone**, before the
+~11 GiB hot cache (`cache_size_gib`), cold-data buffers, or any tile. **It does not fit in
+31 GiB**, and you cannot set `max_accounts` below the chain's real account count (the validator
+crashes).
 
 So the honest framing the next session must start from:
 
-- Cutting **tiles** (CPU/coordination structures) saves modest memory and is straightforward.
-- The **account index for full mainnet state does not fit in 31 GiB of pinned RAM.** That is
-  the dominant open question, not a detail. Candidate directions to investigate (none yet
-  validated — this is the first real thing the iterate-loop should resolve):
-  1. **Back the accounts workspace with a file on NVMe instead of pinned huge pages**, letting
-     the page cache spill cold index/data to disk (slow, but the host has ~520 GB free disk).
-     Whether firedancer's workspace/`accdb` layout permits this for the index is unverified.
+- Cutting **tiles** (CPU/coordination structures) saves modest memory and is straightforward,
+  but does **not** touch the index — the index is the wall.
+- The only lever that moves the wall on this host is **shrinking the account set**:
+  1. **Replay a minimized ledger / minimized snapshot** — a small slot window over a small
+     account subset, so `max_accounts` (and thus index RAM) is small. The offline-replay
+     tooling already produces minimized snapshots for a slot window (see §5). This is the most
+     promising path to *anything* running on 31 GiB.
   2. **Replay a smaller-state cluster** (testnet/devnet have far fewer accounts) to prove the
      path end-to-end before fighting mainnet's size.
-  3. **Replay a minimized ledger / account subset** (the offline-replay tooling already
-     produces minimized snapshots for a slot window — see §5).
-  4. Accept this host is build/dev-only and the real mainnet replay needs a bigger box.
+  3. Accept this host is build/dev-only and real mainnet full-state replay needs a bigger box
+     (≥~128 GiB RAM).
 
-  **Do not assume mainnet full-state replay fits here. Validate the memory model first.**
+  **Do NOT assume mainnet full-state replay fits here, and do NOT expect to spill the index to
+  disk — verified, it can't. Size `max_accounts` to the actual account set and prove it on a
+  small one first.**
 
 `make`/build itself is light (a few GB); the constraint is purely the *runtime* footprint.
 
